@@ -1,0 +1,141 @@
+# Cedar ABAC Prototype
+
+A prototype demonstrating attribute-based access control (ABAC) with [AWS Cedar](https://www.cedarpolicy.com/) as the policy engine, enforcing **row-level** and **column-level** security over a simple Flask + SQLite resources API, with a demo UI.
+
+## What it demonstrates
+
+1. **Row-level security** — a user can only access a resource they own (`resource.owner == principal`), enforced by Cedar point checks on get/delete.
+2. **Partial evaluation → SQL** — the list endpoint doesn't fetch-then-filter. It runs Cedar **partial evaluation** (principal known, resource unknown), takes the residual policy Cedar returns, and compiles it into a SQL `WHERE` clause so filtering happens in the database.
+3. **Column-level security** — protected columns (`cost`, `internal_notes`) are visible based on the user's role, decided per-column by Cedar and pushed into the SQL `SELECT` list.
+
+## Stack
+
+- **Flask** — API + static UI hosting
+- **SQLite** — resource storage
+- **[cedarpy](https://pypi.org/project/cedarpy/)** — Python bindings to the Rust Cedar engine (`is_authorized`, `is_authorized_partial`)
+- Vanilla JS/HTML single-page demo UI
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+python app.py
+# open http://localhost:5000
+```
+
+The database is created and seeded with 5 sample resources on first run.
+
+## Demo users
+
+Authentication is intentionally trivial: the `Authorization` header carries the username directly.
+
+| User    | Role   | Sees protected columns          |
+|---------|--------|---------------------------------|
+| alice   | admin  | `cost` and `internal_notes`     |
+| bob     | editor | `cost` only                     |
+| charlie | viewer | neither                         |
+
+Each user only ever sees rows they own, regardless of role.
+
+## API
+
+All endpoints require an `Authorization: <username>` header.
+
+| Method | Path                  | Description |
+|--------|-----------------------|-------------|
+| GET    | `/api/resources`      | List resources the user can access (Cedar partial eval → SQL filter; columns masked by role). Response includes a `cedar_debug` block showing the residual expression, the generated SQL, and per-column decisions. |
+| GET    | `/api/resources/<id>` | Get one resource. 403 if not the owner; response masked to readable columns. |
+| POST   | `/api/resources`      | Create a resource (`{name, description, cost?, internal_notes?}`); the caller becomes the owner. |
+| DELETE | `/api/resources/<id>` | Delete a resource. 403 if not the owner. |
+| GET    | `/api/users`          | Demo helper: users and their roles for the UI dropdown. |
+
+### Example
+
+```bash
+curl -H "Authorization: bob" http://localhost:5000/api/resources
+# → bob's rows only, without internal_notes; cedar_debug shows:
+#   residual:  resource.owner == User::"bob"
+#   sql:       WHERE owner = 'bob'
+#   select:    SELECT id, name, description, owner, created_at, cost
+```
+
+## How the Cedar integration works
+
+### Policies (`policies.cedar`)
+
+```cedar
+// Row-level: owner-only access
+permit(principal, action in [Action::"GetResource", Action::"DeleteResource",
+                             Action::"ListResources"], resource)
+when { resource.owner == principal };
+
+// Anyone may create (they become the owner)
+permit(principal, action == Action::"CreateResource", resource);
+
+// Column-level: unprotected columns are readable by all
+permit(principal, action == Action::"ReadColumn", resource)
+when { !resource.protected };
+
+// Admins read all protected columns; editors additionally read cost
+permit(principal, action == Action::"ReadColumn", resource)
+when { resource.protected && principal.role == "admin" };
+
+permit(principal, action == Action::"ReadColumn", resource == Column::"cost")
+when { principal.role == "editor" };
+```
+
+### Entity model
+
+Every request is authorized against an entity store built on the fly (`cedar_auth.py`):
+
+- `User::"<name>"` with a `role` attribute
+- `Resource::"<id>"` with `owner` as a User entity reference
+- `Column::"<name>"` with a `protected` boolean
+- `Action::"..."` entities
+
+### Row filtering via partial evaluation
+
+For `GET /api/resources`, `CedarAuthorizer.get_list_filter()` calls cedarpy's
+`is_authorized_partial` with the resource left **unknown**. Cedar returns residual
+policies — the parts it couldn't resolve — as a JSON AST. The `ResidualToSQL`
+translator walks that AST (`&&`, `||`, `==`, attribute access on the unknown
+resource) and emits a parameterized WHERE clause:
+
+```
+policy:    resource.owner == principal
+residual:  resource.owner == User::"bob"     (principal substituted)
+SQL:       WHERE owner = ?   params: ["bob"]
+```
+
+Fully-resolved decisions short-circuit: `Allow` → `1=1`, `Deny` → `1=0`.
+
+### Column masking
+
+`CedarAuthorizer.get_allowed_columns()` runs a `ReadColumn` check per column
+against the `Column` entities. The allowed list becomes the `SELECT` column list,
+so protected values never leave the database for unauthorized roles — get and
+create responses are masked the same way.
+
+## UI
+
+The demo page (`static/index.html`) lets you:
+
+- Switch users (alice/bob/charlie) from a dropdown — the table re-renders with exactly the columns Cedar allows, with a chip bar showing visible vs 🔒 hidden columns
+- Create, get, and delete resources — trying to touch another user's resource surfaces the 403 with Cedar's explanation
+- Inspect the **Cedar debug panel**: the residual expression from partial evaluation, its SQL translation, per-column Allow/Deny decisions, and the final SQL query
+
+## Project layout
+
+```
+app.py            Flask app: endpoints, SQLite, seeding/migration
+cedar_auth.py     CedarAuthorizer + ResidualToSQL (all Cedar interaction)
+policies.cedar    Cedar policy set (row + column rules)
+static/index.html Demo UI
+```
+
+## Caveats (it's a prototype)
+
+- Authorization header is a bare username — no real authentication
+- Users/roles and column metadata are hardcoded dicts in `cedar_auth.py`
+- Column decisions are re-evaluated per request (cache per user+policy-version in real use)
+- The residual→SQL translator supports the operators these policies produce (`&&`, `||`, `==`, attribute access), not the full Cedar language
