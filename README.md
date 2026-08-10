@@ -12,13 +12,27 @@ A prototype demonstrating attribute-based access control (ABAC) with [AWS Cedar]
 
 - **Flask** — API + static UI hosting
 - **SQLite** — resource storage
-- **[cedar-agent](../cedar-agent)** — Cedar runs **out-of-process** as an HTTP service
-  (Spring Boot + cedar-java), called via `POST /v1/is-authorized` and `POST /v1/get-filter`
+- **Cedar**, via a pluggable backend (see below):
+  - **[cedarpy](https://pypi.org/project/cedarpy/)** (default) — in-process Rust bindings,
+    reads `policies.cedar` directly
+  - **[cedar-agent](../cedar-agent)** — Cedar runs **out-of-process** as an HTTP service
+    (Spring Boot + cedar-java), called via `POST /v1/is-authorized` and `POST /v1/get-filter`
 - Vanilla JS/HTML single-page demo UI
 
 ## Quick start
 
-Cedar runs as a separate service, so start it first. Point it at this repo so
+```bash
+pip install -r requirements.txt
+python app.py
+# open http://localhost:5000
+```
+
+The database is created and seeded with 5 sample resources on first run. By default this
+uses the **cedarpy** backend — no other service required.
+
+### Using the cedar-agent backend
+
+Set `CEDAR_BACKEND=cedar_agent` and start cedar-agent first, pointed at this repo so
 `policies.cedar` stays the single source of truth:
 
 ```bash
@@ -28,26 +42,22 @@ export JAVA_HOME=$PWD/.jdk/jdk-21.0.12+8/Contents/Home
 # look for: Loaded 5 Cedar polic(ies)
 ```
 
-Then the app:
-
 ```bash
-pip install -r requirements.txt
-python app.py
-# open http://localhost:5000
+CEDAR_BACKEND=cedar_agent python app.py
 ```
-
-The database is created and seeded with 5 sample resources on first run.
 
 ### Configuration
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `CEDAR_AGENT_URL` | `http://localhost:8080` | Base URL of the cedar-agent service |
-| `CEDAR_AGENT_TIMEOUT` | `5` | Per-request timeout in seconds |
+| `CEDAR_BACKEND` | `cedarpy` | `cedarpy` (in-process) or `cedar_agent` (HTTP service) |
+| `CEDAR_AGENT_URL` | `http://localhost:8080` | Base URL of the cedar-agent service (`cedar_agent` backend only) |
+| `CEDAR_AGENT_TIMEOUT` | `5` | Per-request timeout in seconds (`cedar_agent` backend only) |
 
-If cedar-agent is unreachable, every authorized endpoint returns **503**
-("Authorization service unavailable") — deliberately distinct from the **403** Cedar
-returns when it actually denies. The app fails closed either way.
+Under the `cedar_agent` backend, an unreachable cedar-agent makes every authorized endpoint
+return **503** ("Authorization service unavailable") — deliberately distinct from the **403**
+Cedar returns when it actually denies. The `cedarpy` backend has no such failure mode: Cedar
+runs in the same process.
 
 ## Demo users
 
@@ -110,22 +120,27 @@ when { principal.role == "editor" };
 
 ### Entity model
 
-Every request is authorized against an entity store built on the fly (`cedar_auth.py`)
-and sent to cedar-agent in the request body — the service holds the policies, the app
-supplies the data:
+Every request is authorized against a `User`/`Resource`/`Column`/`Action` entity model
+built on the fly in `cedar_auth.py` (`_build_entities`):
 
 - `User::"<name>"` with a `role` attribute
 - `Resource::"<id>"` with `owner` as a User entity reference
 - `Column::"<name>"` with a `protected` boolean
 - `Action::"..."` entities
 
+How that data reaches Cedar depends on the backend: the `cedarpy` backend serializes the
+whole entity store into each in-process call; the `cedar_agent` backend sends only the
+principal's id/attrs and the resource(s) under test — cedar-agent has no entity store or
+notion of `parents`, so entities never carry group membership, only attributes.
+
 ### Row filtering via partial evaluation
 
-For `GET /api/resources`, `CedarAuthorizer.get_list_filter()` POSTs to cedar-agent's
-`/v1/get-filter` with the resource left **unknown**. Cedar returns residual
-policies — the parts it couldn't resolve — as a JSON AST. The `ResidualToSQL`
-translator walks that AST (`&&`, `||`, `==`, attribute access on the unknown
-resource) and emits a parameterized WHERE clause:
+For `GET /api/resources`, `CedarAuthorizer.get_list_filter()` runs Cedar **partial
+evaluation** with the resource left **unknown** (cedarpy's `is_authorized_partial`, or
+cedar-agent's `POST /v1/get-filter`). Cedar returns residual policies — the parts it
+couldn't resolve — as a JSON AST. The `ResidualToSQL` translator (shared by both backends,
+since cedar-agent's residual format is identical to cedarpy's) walks that AST (`&&`, `||`,
+`==`, attribute access on the unknown resource) and emits a parameterized WHERE clause:
 
 ```
 policy:    resource.owner == principal
@@ -137,14 +152,16 @@ Fully-resolved decisions short-circuit: `Allow` → `1=1`, `Deny` → `1=0`.
 
 ### Column masking
 
-`CedarAuthorizer.get_allowed_columns()` runs a `ReadColumn` check per column
-against the `Column` entities. The allowed list becomes the `SELECT` column list,
-so protected values never leave the database for unauthorized roles — get and
-create responses are masked the same way.
+`CedarAuthorizer.get_allowed_columns()` asks Cedar `ReadColumn` for every column. The
+allowed list becomes the `SELECT` column list, so protected values never leave the
+database for unauthorized roles — get and create responses are masked the same way.
 
-Because each column is its own check, `GET /api/resources` makes one cedar-agent call
-per column plus one for the row filter (8 in total). They share a keep-alive
-`requests.Session`; a real deployment would want a batch endpoint or a decision cache.
+The two backends differ in how many Cedar calls this takes: `cedarpy` checks one column
+per call (7 calls, in-process — no network cost). `cedar_agent` batches all 7 columns into
+a single `POST /v1/is-authorized` request (its matrix-shaped API evaluates every action
+against every resource in one call), so `GET /api/resources` costs 2 HTTP round trips
+total (the batched column check, plus the row filter), over a shared keep-alive
+`requests.Session`.
 
 ## UI
 
@@ -158,8 +175,8 @@ The demo page (`static/index.html`) lets you:
 
 ```
 app.py            Flask app: endpoints, SQLite, seeding/migration
-cedar_auth.py     CedarAgentClient + CedarAuthorizer + ResidualToSQL
-policies.cedar    Cedar policy set (row + column rules) — loaded by cedar-agent
+cedar_auth.py     CedarPyBackend + CedarAgentBackend + CedarAuthorizer + ResidualToSQL
+policies.cedar    Cedar policy set (row + column rules)
 static/index.html Demo UI
 ```
 
@@ -169,3 +186,5 @@ static/index.html Demo UI
 - Users/roles and column metadata are hardcoded dicts in `cedar_auth.py`
 - Column decisions are re-evaluated per request (cache per user+policy-version in real use)
 - The residual→SQL translator supports the operators these policies produce (`&&`, `||`, `==`, attribute access), not the full Cedar language
+- The `cedar_agent` backend has no way to express entity hierarchy (`principal in
+  Group::"..."`) — cedar-agent's API carries attributes only, no parents

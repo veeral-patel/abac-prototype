@@ -18,6 +18,7 @@ app = Flask(__name__, static_folder="static")
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "resources.db")
 authorizer = CedarAuthorizer()
+app.logger.info("Cedar backend: %s", authorizer.backend_name)
 
 
 @app.errorhandler(CedarAgentUnavailable)
