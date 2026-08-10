@@ -1,21 +1,29 @@
 """
-Cedar authorization wrapper using the `cedarpy` package (Rust Cedar bindings).
+Cedar authorization wrapper backed by the `cedar-agent` HTTP service.
 
 Provides:
   - CedarAuthorizer.is_authorized(principal, action, resource_id, resource_attrs) -> bool
   - CedarAuthorizer.get_list_filter(username) -> (sql_where, params, partial_eval_info)
 
-The list filter is derived via real Cedar partial evaluation: with the principal
-known and the resource unknown, Cedar returns residual policies, which we
-translate into a SQL WHERE clause.
+Cedar itself runs out-of-process: cedar-agent owns the policy set (loaded from
+policies.cedar on its side) and exposes POST /v1/is-authorized and
+POST /v1/get-filter. This module builds the same requests and entity store it
+always did and sends them over HTTP instead of calling a local binding.
+
+The list filter is still derived via real Cedar partial evaluation: with the
+principal known and the resource unknown, Cedar returns residual policies, which
+we translate into a SQL WHERE clause.
 """
 
-import json
 import os
 
-from cedarpy import Decision, is_authorized, is_authorized_partial
+import requests
 
-POLICY_FILE = os.path.join(os.path.dirname(__file__), "policies.cedar")
+CEDAR_AGENT_URL = os.environ.get("CEDAR_AGENT_URL", "http://localhost:8080").rstrip("/")
+
+# Authorization is an availability-critical dependency; keep the timeout tight so a
+# hung agent surfaces as a 503 rather than stalling the request.
+CEDAR_AGENT_TIMEOUT = float(os.environ.get("CEDAR_AGENT_TIMEOUT", "5"))
 
 ACTIONS = ["GetResource", "CreateResource", "DeleteResource", "ListResources", "ReadColumn"]
 
@@ -38,9 +46,46 @@ COLUMNS = {
 }
 
 
-def _load_policy_text():
-    with open(POLICY_FILE, "r") as f:
-        return f.read()
+class CedarAgentUnavailable(Exception):
+    """
+    cedar-agent could not be reached, or answered with something other than a
+    decision. Deliberately distinct from a Cedar `Deny`: callers fail closed
+    either way, but this means "authorization is unavailable" (503), not
+    "you are not allowed" (403).
+    """
+
+
+class CedarAgentClient:
+    """Thin HTTP client for cedar-agent's two endpoints."""
+
+    def __init__(self, base_url=CEDAR_AGENT_URL, timeout=CEDAR_AGENT_TIMEOUT):
+        self.base_url = base_url
+        self.timeout = timeout
+        # A session keeps the connection alive across the several calls a single
+        # request makes (one per column, plus the list filter).
+        self._session = requests.Session()
+
+    def _post(self, path, payload):
+        url = f"{self.base_url}{path}"
+        try:
+            response = self._session.post(url, json=payload, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise CedarAgentUnavailable(f"cannot reach cedar-agent at {url}: {e}") from e
+
+        if response.status_code != 200:
+            raise CedarAgentUnavailable(
+                f"cedar-agent {path} returned {response.status_code}: {response.text[:200]}"
+            )
+        try:
+            return response.json()
+        except ValueError as e:
+            raise CedarAgentUnavailable(f"cedar-agent {path} returned non-JSON: {e}") from e
+
+    def is_authorized(self, request, entities):
+        return self._post("/v1/is-authorized", {**request, "entities": entities})
+
+    def get_filter(self, request, entities):
+        return self._post("/v1/get-filter", {**request, "entities": entities})
 
 
 def _action_entities():
@@ -160,8 +205,9 @@ class ResidualToSQL:
 
 
 class CedarAuthorizer:
-    def __init__(self):
-        self._policy_text = _load_policy_text()
+    def __init__(self, client=None):
+        # Policies live in cedar-agent now; nothing to load here.
+        self._client = client or CedarAgentClient()
 
     def _build_entities(self, principal_id, resource_id=None, resource_attrs=None):
         user_attrs = {}
@@ -186,23 +232,25 @@ class CedarAuthorizer:
                 {"uid": {"type": "Resource", "id": resource_id}, "attrs": attrs, "parents": []}
             )
 
-        return json.dumps(entities)
+        return entities
 
     def is_authorized(self, principal: str, action: str, resource_id: str, resource_attrs: dict) -> bool:
-        """Point authorization check. Denies on any Cedar error."""
-        try:
-            request = {
-                "principal": f'User::"{principal}"',
-                "action": f'Action::"{action}"',
-                "resource": f'Resource::"{resource_id}"',
-                "context": {},
-            }
-            entities = self._build_entities(principal, resource_id, resource_attrs)
-            result = is_authorized(request, self._policy_text, entities)
-            return result.decision == Decision.Allow
-        except Exception as e:
-            print(f"[CedarAuthorizer] Error during authorization: {e}")
-            return False
+        """
+        Point authorization check.
+
+        Returns False when Cedar denies. Raises CedarAgentUnavailable if the
+        decision could not be obtained at all, so an outage is not silently
+        reported as a denial.
+        """
+        request = {
+            "principal": f'User::"{principal}"',
+            "action": f'Action::"{action}"',
+            "resource": f'Resource::"{resource_id}"',
+            "context": {},
+        }
+        entities = self._build_entities(principal, resource_id, resource_attrs)
+        result = self._client.is_authorized(request, entities)
+        return result.get("decision") == "Allow"
 
     def get_allowed_columns(self, username: str):
         """
@@ -213,18 +261,14 @@ class CedarAuthorizer:
         entities = self._build_entities(username)
         allowed, decisions = [], {}
         for col in COLUMNS:
-            try:
-                request = {
-                    "principal": f'User::"{username}"',
-                    "action": 'Action::"ReadColumn"',
-                    "resource": f'Column::"{col}"',
-                    "context": {},
-                }
-                result = is_authorized(request, self._policy_text, entities)
-                ok = result.decision == Decision.Allow
-            except Exception as e:
-                print(f"[CedarAuthorizer] Column check error for '{col}': {e}")
-                ok = False
+            request = {
+                "principal": f'User::"{username}"',
+                "action": 'Action::"ReadColumn"',
+                "resource": f'Column::"{col}"',
+                "context": {},
+            }
+            result = self._client.is_authorized(request, entities)
+            ok = result.get("decision") == "Allow"
             decisions[col] = "Allow" if ok else "Deny"
             if ok:
                 allowed.append(col)
@@ -258,18 +302,19 @@ class CedarAuthorizer:
         }
         entities = self._build_entities(username)
 
-        result = is_authorized_partial(request, self._policy_text, entities)
+        result = self._client.get_filter(request, entities)
+        decision = result.get("decision")
 
-        if result.decision == Decision.Allow:
+        if decision == "Allow":
             # All policies fully resolved to permit — no filter needed
             return "1=1", [], self._info(username, result, "TRUE (allow all)", [])
-        if result.decision == Decision.Deny:
+        if decision == "Deny":
             return "1=0", [], self._info(username, result, "FALSE (deny all)", [])
 
-        # NoDecision: translate each residual permit policy to SQL, OR together
+        # No decision: translate each residual permit policy to SQL, OR together
         translator = ResidualToSQL()
         clauses, params = [], []
-        for policy_id, residual in result.residuals.items():
+        for policy_id, residual in result.get("residuals", {}).items():
             translated = translator.policy_condition_to_sql(residual)
             if translated is True:
                 return "1=1", [], self._info(username, result, "TRUE (allow all)", [])
@@ -290,14 +335,14 @@ class CedarAuthorizer:
         for p in params:
             rendered_sql = rendered_sql.replace("?", f"'{p}'", 1)
         return {
-            "method": "cedar_partial_evaluation (cedarpy is_authorized_partial)",
+            "method": f"cedar_partial_evaluation (cedar-agent POST {CEDAR_AGENT_URL}/v1/get-filter)",
             "principal": f'User::"{username}"',
             "action": 'Action::"ListResources"',
             "unknown": "resource (unbound)",
             "cedar_policy_condition": "resource.owner == principal",
-            "partial_decision": str(partial_result.decision),
+            "partial_decision": partial_result.get("decision") or "NoDecision",
             "residual_expression": residual_expression,
-            "raw_residuals": partial_result.residuals,
+            "raw_residuals": partial_result.get("residuals", {}),
             "sql_filter": rendered_sql,
             "sql_params": params,
             "note": (

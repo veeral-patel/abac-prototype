@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, send_from_directory, g
 
-from cedar_auth import CedarAuthorizer, USERS
+from cedar_auth import CedarAgentUnavailable, CedarAuthorizer, USERS
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -18,6 +18,16 @@ app = Flask(__name__, static_folder="static")
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "resources.db")
 authorizer = CedarAuthorizer()
+
+
+@app.errorhandler(CedarAgentUnavailable)
+def handle_cedar_unavailable(e):
+    """
+    Cedar could not answer, so no request is authorized. This is deliberately a
+    503 rather than a 403: nothing was denied, the policy engine is simply down.
+    """
+    app.logger.error("cedar-agent unavailable: %s", e)
+    return jsonify({"error": "Authorization service unavailable", "detail": str(e)}), 503
 
 # ---------------------------------------------------------------------------
 # Database helpers
@@ -190,6 +200,7 @@ def get_resource(resource_id):
 
     resource = row_to_dict(row)
 
+    # check row level control
     allowed = authorizer.is_authorized(
         principal=user,
         action="GetResource",
